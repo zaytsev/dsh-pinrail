@@ -40,6 +40,8 @@ The terminal profile uses DSH's normal model selection and credentials. Run DSH'
 
 - The reporter reports `started`, `prompt`, `queued`, `working`, `needs_input`, `turn_ended` and `ended` events with `protocol: 1`, `pid` and `cwd`. Pinrail's hook command stamps the event, origin and process and posts it through the existing report API.
 - A prompt report can return Pinrail browser context. The reporter injects it as an extra user-role context message in the same step, using DSH's pre-step decision.
+- When the profile composes DSH's `agent-preset-registry`, the terminal app resolves and mounts the profile's default preset for new sessions and records that preset in the session metadata. Resume resolves and mounts the session's latest recorded preset. Profiles without a preset registry continue to use their deployment-wide composition.
+- Tool execution is selected by the DSH profile, not by the Pinrail reporter. A profile can enable PTC at the deployment scope or through a preset such as `ptc`; Pinrail's terminal app composes and preserves that choice without installing tools or an executor itself.
 - Pinrail types messages into the terminal when the agent is idle. The terminal app enables bracketed paste, preserves multiline pastes, and the reporter's `prompt` report confirms receipt.
 - Start and Resume use the launch manifest. Start passes the task as `--task`, so Pinrail does not have to type a work-item prompt. Resume adopts the named DSH session in this profile.
 - All other Pinrail features remain Pinrail's own skill and CLI: reviews, questions, work items, browser automation and delegation. DSH's shell has `DSH_SESSION_ID`; the Pinrail registry entry uses it, so commands from DSH attach to the session.
@@ -47,7 +49,7 @@ The terminal profile uses DSH's normal model selection and credentials. Run DSH'
 ## Limits
 
 - The `pinrail` profile is not the DSH Web profile. It has no Web server, client, UI, browser bundle or HMR.
-- Pinrail's Start and Resume target sessions in the `pinrail` profile. DSH refuses to adopt sessions from other compositions (for example the Web profile), so those sessions are not resumable through this agent.
+- Pinrail's Start and Resume target sessions in the `pinrail` profile. Resume can restore a session's recorded agent preset only when that preset ID and its services are composed by the active profile. The example Web profile's PTC sessions therefore require a compatible `ptc` composition in the `pinrail` profile.
 - The terminal client is line-oriented, not a full-screen TUI. Approvals and user questions use simple terminal prompts. Rich Markdown and image rendering in questions is not provided.
 - Pinrail does not parse DSH session logs as transcripts. Turn excerpts come from the reporter's hook reports.
 - Messages to sessions Pinrail did not start use Pinrail's normal `pinrail status` delivery rather than terminal typing.
@@ -56,7 +58,7 @@ The terminal profile uses DSH's normal model selection and credentials. Run DSH'
 ## Verification
 
 - Reporter unit test: `node --test packages/dsh-pinrail/test/reporter.test.js` (passes with Node 24).
-- Terminal I/O tests: `node --test packages/dsh-pinrail-cli/test/terminal.test.js` (passes with Node 24).
+- Terminal and preset-composition tests: `node --test packages/dsh-pinrail-cli/test/*.test.js` (passes with Node 24).
 - Pinrail runtime tests: `cargo test -p pinrail-runtime --lib agents::dsh` and `--lib detect::tests` pass; `cargo check` passes for `pinrail-runtime` and the `pinrail` CLI. The existing Codex tests that need the `codex` binary fail in this environment for lack of that binary, unrelated to these changes.
 - DSH manual run: the minimal profile started, created a DSH session, executed a real turn, and emitted `started / working / prompt / turn_ended` to a fake Pinrail command. A fresh profile and manifest installed successfully via the setup script.
 - Not run here: a build/install of the patched Pinrail desktop app and a visual Start/Resume/Connect check in its UI. That requires rebuilding Pinrail from the patch and is the remaining integration check.

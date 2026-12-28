@@ -174,7 +174,7 @@ export function apply(ctx) {
   })
 }
 
-async function run(ctx, exit, terminal) {
+export async function run(ctx, exit, terminal) {
   let args
   try {
     args = parseArgs(ctx.get('cmdlineArgs')?.get() ?? [])
@@ -204,6 +204,7 @@ async function run(ctx, exit, terminal) {
   const approval = ctx.get('approval')
   const subagents = ctx.get('subagents')
   const fs = ctx.get('fs')
+  const agentPresets = ctx.get('agentPresets')
   if (args.permissionMode !== undefined && permissions === undefined) {
     throw new Error('--permission-mode requires the permission-presets service')
   }
@@ -262,8 +263,12 @@ async function run(ctx, exit, terminal) {
       : fs.processPath(await fs.resolve('.'))
     const selection = defaultModel.currentSelection()
     const agentOptions = { ...selection }
+    let agentPreset
 
-    const setup = (agentCtx, created) => {
+    const setup = async (agentCtx, created) => {
+      if (agentPreset !== undefined) {
+        await agentPresets.mount(agentCtx, agentPreset)
+      }
       if (args.resume !== undefined) {
         const previous = created.model.current()
         const configured = { ...selection }
@@ -280,12 +285,15 @@ async function run(ctx, exit, terminal) {
       if (query === undefined) throw new Error('--resume needs the session-query service')
       const observation = await query.observeSession(args.resume)
       try {
-        const preset = currentPreset(observation.header, observation.events)
-        if (preset !== undefined) {
-          throw new Error('session "' + args.resume + '" runs under agent preset "' + preset + '", which this Pinrail CLI profile does not compose')
-        }
         if (observation.header.origin === 'subagent') {
           throw new Error('session "' + args.resume + '" is a subagent session and cannot be driven directly')
+        }
+        const recordedPreset = currentPreset(observation.header, observation.events)
+        if (recordedPreset !== undefined && agentPresets === undefined) {
+          throw new Error('session "' + args.resume + '" runs under agent preset "' + recordedPreset + '", but this Pinrail DSH profile has no agent-preset registry')
+        }
+        if (agentPresets !== undefined) {
+          agentPreset = (await agentPresets.resolve(recordedPreset)).id
         }
       } finally {
         observation[Symbol.dispose]?.()
@@ -300,10 +308,16 @@ async function run(ctx, exit, terminal) {
       terminal.write('Resumed DSH session ' + String(agent.session.id) + '\n')
       printHistory(terminal, agent.session)
     } else {
+      if (agentPresets !== undefined) {
+        agentPreset = (await agentPresets.resolve()).id
+      }
       const sessionId = 'session-' + randomUUID()
       const created = await agents.create({
         sessionId,
-        meta: { cwd },
+        meta: {
+          cwd,
+          ...(agentPreset === undefined ? {} : { agentPreset }),
+        },
         agentOptions,
         setup,
       })

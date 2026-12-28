@@ -5,3 +5,11 @@ A minimal interactive DSH profile used by Pinrail to start and resume DeepSeek H
 Start it directly with `dsh --profile pinrail`, or let Pinrail pass the recorded DSH launcher and profile from the setup manifest. Type a message at `dsh> `; Pinrail may type messages while the agent is idle. Approvals and ask-user questions are answered in the terminal.
 
 The setup command creates the profile and manifest. Pinrail's Connect installs its skill; this profile does not auto-install it.
+
+## Agent presets and tool execution
+
+The terminal app composes sessions through DSH's `agentPresets` service when the profile provides one. For a new session it resolves the registry's default preset, mounts that preset in the unpublished agent scope, and records the resolved ID in the session header. For `--resume` it reads the header and any later `agent-preset/selected` events, resolves the latest preset ID, and mounts it before the session can run. If a recorded preset is present but the active profile has no preset registry, resume fails instead of running under a different composition.
+
+Profiles without `agentPresets` keep their former behavior: the session uses the profile's deployment-wide plugin composition. This is also how a profile can select PTC directly by enabling `@deepseek-ai/dsh-tool-executor-ptc` in place of the native executor.
+
+The CLI does not mount or configure a tool executor itself. To use PTC with an agent preset, the profile must compose the PTC runtime and executor inside that preset and select it as the default (or record it on the session). The reporter plugin only reports lifecycle and wait state, so PTC programs and their nested tool calls pass through DSH's normal tool pipeline and session events.
