@@ -13,3 +13,5 @@ The terminal app composes sessions through DSH's `agentPresets` service when the
 Profiles without `agentPresets` keep their former behavior: the session uses the profile's deployment-wide plugin composition. This is also how a profile can select PTC directly by enabling `@deepseek-ai/dsh-tool-executor-ptc` in place of the native executor.
 
 The CLI does not mount or configure a tool executor itself. To use PTC with an agent preset, the profile must compose the PTC runtime and executor inside that preset and select it as the default (or record it on the session). The reporter plugin only reports lifecycle and wait state, so PTC programs and their nested tool calls pass through DSH's normal tool pipeline and session events.
+
+The terminal transcript shows the top-level `run_code` call plus each nested PTC call from `tool/ptc-dispatch-start`, indented beneath it. Nested approvals look up the matching dispatch arguments by `subCallId`, so the terminal can show the command or path being approved instead of only the tool name.

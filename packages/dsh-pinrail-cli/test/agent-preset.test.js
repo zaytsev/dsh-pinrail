@@ -20,11 +20,12 @@ function agentStub() {
   return { agent, selectedModels, messages }
 }
 
-async function execute({ argv, agentPresets, observation }) {
+async function execute({ argv, agentPresets, observation, events = [] }) {
   const { agent, selectedModels, messages } = agentStub()
   let operation
   let observed = false
   let disposed = false
+  const listeners = new Map()
 
   const services = {
     cmdlineArgs: { get: () => argv },
@@ -62,7 +63,15 @@ async function execute({ argv, agentPresets, observation }) {
 
   const ctx = {
     get: name => services[name],
-    on: () => () => {},
+    on(name, listener) {
+      const entries = listeners.get(name) ?? []
+      entries.push(listener)
+      listeners.set(name, entries)
+      return () => {
+        const index = entries.indexOf(listener)
+        if (index !== -1) entries.splice(index, 1)
+      }
+    },
   }
   const input = new PassThrough()
   const output = new PassThrough()
@@ -74,7 +83,12 @@ async function execute({ argv, agentPresets, observation }) {
   const terminal = new Terminal({ input, output, error })
   let exitCode
   const running = run(ctx, code => { exitCode = code }, terminal)
-  setImmediate(() => input.end())
+  setImmediate(() => {
+    for (const event of events) {
+      for (const listener of listeners.get('session/event') ?? []) listener(agent.session, event)
+    }
+    input.end()
+  })
   try {
     await running
   } catch (failure) {
@@ -165,4 +179,20 @@ test('a preset-free profile creates the same metadata as before', async () => {
   assert.equal(result.exitCode, 0)
   assert.equal(result.operation.kind, 'create')
   assert.deepEqual(result.operation.options.meta, { cwd: '.' })
+})
+
+test('prints nested PTC calls with their parsed arguments', async () => {
+  const result = await execute({
+    argv: ['--task', 'hello'],
+    events: [
+      {
+        type: 'tool/ptc-dispatch-start',
+        data: { name: 'read', arguments: { file_path: '/tmp/example.txt' } },
+      },
+    ],
+  })
+
+  assert.equal(result.failure, undefined)
+  assert.equal(result.exitCode, 0)
+  assert.match(result.stdout, /\n  \[read\] \/tmp\/example\.txt\n/)
 })

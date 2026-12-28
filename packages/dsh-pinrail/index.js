@@ -35,15 +35,20 @@ function oneLine(value, limit = 200) {
   return line.length > limit ? line.slice(0, limit) : line
 }
 
-function summaryOfArguments(raw) {
+function parsedArguments(raw) {
+  if (raw !== null && typeof raw === 'object') return raw
   if (typeof raw !== 'string' || raw.trim() === '') return undefined
-  let value
   try {
-    value = JSON.parse(raw)
+    const value = JSON.parse(raw)
+    return value !== null && typeof value === 'object' ? value : undefined
   } catch {
-    return oneLine(raw)
+    return undefined
   }
-  if (value === null || typeof value !== 'object') return undefined
+}
+
+function summaryOfArguments(raw) {
+  const value = parsedArguments(raw)
+  if (value === undefined) return oneLine(raw)
   for (const key of ['command', 'file_path', 'path', 'url', 'description', 'question']) {
     const found = oneLine(value[key])
     if (found !== undefined) return found
@@ -52,14 +57,11 @@ function summaryOfArguments(raw) {
 }
 
 function firstQuestion(raw) {
-  if (typeof raw !== 'string' || raw.trim() === '') return undefined
-  try {
-    const value = JSON.parse(raw)
-    const question = value?.questions?.[0]
-    return oneLine(question?.question ?? question?.id) ?? oneLine(raw)
-  } catch {
-    return undefined
-  }
+  const value = parsedArguments(raw)
+  if (value === undefined) return undefined
+  const question = Array.isArray(value.questions) ? value.questions[0] : undefined
+  return oneLine(question?.question ?? question?.id)
+    ?? (typeof raw === 'string' ? oneLine(raw) : undefined)
 }
 
 /**
@@ -188,6 +190,22 @@ export function apply(ctx, config = {}) {
     })
   }
 
+  function startCall(state, data, callId) {
+    const tool = data.name
+    const summary = summaryOfArguments(data.arguments)
+    if (callId !== undefined) state.calls.set(callId, { tool, summary })
+    if (tool !== 'ask_user_question' || callId === undefined) return
+    const text = firstQuestion(data.arguments)
+    state.questions.set(callId, { tool: 'ask_user_question', summary: text })
+    reportNeedsInput(state, 'question', 'ask_user_question', text)
+  }
+
+  function settleCall(state, callId) {
+    if (callId === undefined) return
+    state.calls.delete(callId)
+    if (state.questions.delete(callId) && !waits(state)) reportWorking(state)
+  }
+
   function addState(agent) {
     const header = agent.session?.header ?? {}
     const sessionId = String(agent.session?.id ?? header.id ?? '')
@@ -257,22 +275,21 @@ export function apply(ctx, config = {}) {
       }
       case 'tool/call': {
         const data = event.data ?? {}
-        const callId = data.callId ?? data.id
-        const tool = data.name
-        const summary = summaryOfArguments(data.arguments)
-        if (callId !== undefined) state.calls.set(callId, { tool, summary })
-        if (tool === 'ask_user_question' && callId !== undefined) {
-          const text = firstQuestion(data.arguments)
-          state.questions.set(callId, { tool: 'ask_user_question', summary: text })
-          reportNeedsInput(state, 'question', 'ask_user_question', text)
-        }
+        startCall(state, data, data.callId ?? data.id)
+        break
+      }
+      case 'tool/ptc-dispatch-start': {
+        const data = event.data ?? {}
+        startCall(state, data, data.subCallId)
         break
       }
       case 'tool/result': {
         const callId = event.data?.callId ?? event.data?.message?.toolCallId
-        if (callId !== undefined && state.questions.delete(callId)) {
-          if (!waits(state)) reportWorking(state)
-        }
+        settleCall(state, callId)
+        break
+      }
+      case 'tool/ptc-dispatch': {
+        settleCall(state, event.data?.subCallId)
         break
       }
       case 'approval/asked': {
@@ -303,6 +320,7 @@ export function apply(ctx, config = {}) {
         }
         state.approvals.clear()
         state.questions.clear()
+        state.calls.clear()
         state.lastState = 'idle'
         report(state, 'turn_ended', {
           end,

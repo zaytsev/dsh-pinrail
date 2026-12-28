@@ -51,15 +51,20 @@ function oneLine(value, limit = 200) {
   return line.length > limit ? line.slice(0, limit - 1) + '…' : line
 }
 
-function argsSummary(raw) {
-  if (typeof raw !== 'string' || raw.trim() === '') return ''
-  let value
+function parsedArguments(raw) {
+  if (raw !== null && typeof raw === 'object') return raw
+  if (typeof raw !== 'string' || raw.trim() === '') return undefined
   try {
-    value = JSON.parse(raw)
+    const value = JSON.parse(raw)
+    return value !== null && typeof value === 'object' ? value : undefined
   } catch {
-    return oneLine(raw) ?? ''
+    return undefined
   }
-  if (value === null || typeof value !== 'object') return ''
+}
+
+function argsSummary(raw) {
+  const value = parsedArguments(raw)
+  if (value === undefined) return oneLine(raw) ?? ''
   for (const key of ['command', 'file_path', 'path', 'url', 'description', 'question']) {
     const found = oneLine(value[key])
     if (found !== undefined) return found
@@ -119,6 +124,9 @@ function toolCallFor(agent, callId) {
     const event = agent.session.eventAt(index)
     if (!event) break
     if (event.type === 'tool/call' && event.data?.callId === callId) return event.data
+    if (event.type === 'tool/ptc-dispatch-start' || event.type === 'tool/ptc-dispatch') {
+      if (event.data?.subCallId === callId) return event.data
+    }
   }
   return undefined
 }
@@ -338,6 +346,10 @@ export async function run(ctx, exit, terminal) {
         const data = event.data ?? {}
         const summary = argsSummary(data.arguments)
         terminal.write('\n[' + (data.name ?? 'tool') + ']' + (summary === '' ? '' : ' ' + summary) + '\n')
+      } else if (event.type === 'tool/ptc-dispatch-start') {
+        const data = event.data ?? {}
+        const summary = argsSummary(data.arguments)
+        terminal.write('\n  [' + (data.name ?? 'tool') + ']' + (summary === '' ? '' : ' ' + summary) + '\n')
       } else if (event.type === 'turn/end') {
         const reason = event.data?.reason
         if (reason?.kind === 'error') {
