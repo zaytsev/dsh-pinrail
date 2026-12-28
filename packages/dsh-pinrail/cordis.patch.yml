@@ -1,0 +1,7 @@
+- insert:
+    - id: dsh-pinrail
+      name: 'dsh-pinrail'
+      config:
+        reportSubagents: false
+        browserContext: true
+        promptHookTimeoutMs: 1500

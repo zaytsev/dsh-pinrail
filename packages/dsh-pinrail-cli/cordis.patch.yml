@@ -1,0 +1,13 @@
+# Minimal terminal agent app over dsh-base: no Web, HTTP, browser or HMR.
+- id: system-prompt
+  config:
+    personaPrefix: >-
+      You are a coding agent powered by the {{model}} model.
+
+- id: hmr
+  disabled: true
+
+- insert:
+    - id: dsh-pinrail-cli
+      name: 'dsh-pinrail-cli'
+      inject: [agentDefaultModel, agents, sessions]

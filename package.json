@@ -1,0 +1,8 @@
+{
+  "name": "dsh-pinrail-workspace",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*"
+  ]
+}

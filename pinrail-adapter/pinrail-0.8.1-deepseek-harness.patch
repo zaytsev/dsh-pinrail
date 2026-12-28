@@ -1,0 +1,462 @@
+diff --git a/desktop/runtime/src/agent.rs b/desktop/runtime/src/agent.rs
+index 61397c6..380ac5b 100644
+--- a/desktop/runtime/src/agent.rs
++++ b/desktop/runtime/src/agent.rs
+@@ -6,7 +6,7 @@ use std::path::Path;
+ 
+ use serde_json::Value;
+ 
+-use crate::agents::{Antigravity, ClaudeCode, Codex, Copilot, Cursor, Grok, OpenCode, Pi};
++use crate::agents::{Antigravity, ClaudeCode, Codex, Copilot, Cursor, Dsh, Grok, OpenCode, Pi};
+ use crate::connection::{Shell, SkillFiles, SkillState};
+ use crate::hooks::HookReport;
+ use crate::integration::HookState;
+@@ -675,6 +675,7 @@ pub fn adapter(name: &str) -> Option<&'static dyn Agent> {
+         "copilot" => &Copilot,
+         "pi" => &Pi,
+         "cursor" => &Cursor,
++        "deepseek-harness" => &Dsh,
+         "opencode" => &OpenCode,
+         _ => return None,
+     };
+diff --git a/desktop/runtime/src/agents/dsh.rs b/desktop/runtime/src/agents/dsh.rs
+new file mode 100644
+index 0000000..84a9ff8
+--- /dev/null
++++ b/desktop/runtime/src/agents/dsh.rs
+@@ -0,0 +1,283 @@
++//! DeepSeek Harness: sessions of the minimal Pinrail DSH profile.
++//!
++//! The DSH reporter plugin sends Pinrail's canonical events through
++//! `pinrail hook deepseek-harness <event>`. The launcher and profile are
++//! recorded by the DSH setup command in the Pinrail manifest, so starting and
++//! resuming never depend on whichever `dsh` happens to be on PATH.
++
++use std::path::{Path, PathBuf};
++
++use serde_json::Value;
++
++use crate::agent::{Agent, Env, PASTE_AND_ENTER, StartPlan, StartRequest, SubmitPlan, resumable_id, spec};
++use crate::hooks::{HookEvent, HookReport, TurnEnd, WaitKind, common, start_source, text};
++use crate::integration::HookState;
++use crate::registry::AgentSpec;
++
++pub struct Dsh;
++
++/// The manifest written by `scripts/install-profile.mjs`.
++#[derive(Debug)]
++struct Launch {
++    protocol: u64,
++    dsh: String,
++    profile: String,
++}
++
++/// The DSH configuration root: `$DSH_HOME`, otherwise the configuration
++/// directory this user has, otherwise the standard `~/.dsh`.
++fn dsh_home(home: &Path, env: Env) -> PathBuf {
++    if let Some(value) = env("DSH_HOME").filter(|v| !v.trim().is_empty()) {
++        return PathBuf::from(value);
++    }
++    let config = home.join(".config").join("dsh");
++    if config.join("pinrail").join("agent.json").is_file() || config.join("profiles").is_dir() {
++        return config;
++    }
++    home.join(".dsh")
++}
++
++fn process_home() -> PathBuf {
++    std::env::var_os("HOME")
++        .or_else(|| std::env::var_os("USERPROFILE"))
++        .map(PathBuf::from)
++        .unwrap_or_default()
++}
++
++fn launch_in(home: &Path, env: Env) -> Option<Launch> {
++    let text = std::fs::read_to_string(dsh_home(home, env).join("pinrail").join("agent.json")).ok()?;
++    let value: Value = serde_json::from_str(&text).ok()?;
++    let launch = Launch {
++        protocol: value.get("protocol")?.as_u64()?,
++        dsh: value.get("dsh")?.as_str()?.to_string(),
++        profile: value.get("profile")?.as_str()?.to_string(),
++    };
++    (launch.protocol == 1 && !launch.dsh.trim().is_empty() && !launch.profile.trim().is_empty()).then_some(launch)
++}
++
++fn ready_in(home: &Path, env: Env) -> Option<Launch> {
++    let launch = launch_in(home, env)?;
++    let profile = dsh_home(home, env).join("profiles").join(&launch.profile);
++    profile.join("package.json").is_file().then_some(launch)
++}
++
++fn launch_now() -> Option<Launch> {
++    let home = process_home();
++    ready_in(&home, &|key| std::env::var(key).ok())
++}
++
++fn start_argv(launch: &Launch, request: &StartRequest) -> Vec<String> {
++    let mut argv = vec![
++        launch.dsh.clone(),
++        "--profile".to_string(),
++        launch.profile.clone(),
++        // DSH's launcher passes everything after the first unknown option to
++        // the app. This marker makes the following options app options even on
++        // a start with no task.
++        "--pinrail-cli".to_string(),
++    ];
++    argv.extend(request.extra_args.iter().cloned());
++    if let Some(task) = request.task.filter(|task| !task.trim().is_empty()) {
++        argv.push("--task".to_string());
++        argv.push(task.to_string());
++    }
++    argv
++}
++
++fn resume_argv(launch: &Launch, session: &str) -> Option<Vec<String>> {
++    if !resumable_id(session) {
++        return None;
++    }
++    Some(vec![
++        launch.dsh.clone(),
++        "--profile".to_string(),
++        launch.profile.clone(),
++        "--resume".to_string(),
++        session.to_string(),
++    ])
++}
++
++impl Agent for Dsh {
++    fn spec(&self) -> &'static AgentSpec {
++        spec("deepseek-harness")
++    }
++
++    fn config_folder(&self, home: &Path, env: Env) -> Option<PathBuf> {
++        Some(dsh_home(home, env))
++    }
++
++    fn skill_path(&self, home: &Path, env: Env) -> Option<PathBuf> {
++        Some(dsh_home(home, env).join("skills").join("pinrail").join("SKILL.md"))
++    }
++
++    fn reporting_state(&self, home: &Path, env: Env) -> Option<HookState> {
++        Some(if ready_in(home, env).is_some() {
++            HookState::Current
++        } else {
++            HookState::Absent
++        })
++    }
++
++    fn parse_hook(&self, event: &str, input: &Value, env: Env) -> Option<HookReport> {
++        if input.get("protocol").and_then(Value::as_u64) != Some(1) {
++            return None;
++        }
++        let session = env("DSH_SESSION_ID").filter(|value| !value.trim().is_empty())?;
++        let mut detail = common(input);
++        let event = match event {
++            "started" => HookEvent::Started {
++                source: start_source(input)?,
++            },
++            "prompt" => {
++                detail.prompt = text(input, "prompt");
++                HookEvent::Prompt
++            }
++            "queued" => {
++                detail.prompt = text(input, "prompt");
++                HookEvent::Queued
++            }
++            "working" => {
++                detail.tool = text(input, "tool");
++                detail.summary = text(input, "summary");
++                HookEvent::Working
++            }
++            "needs_input" => {
++                detail.tool = text(input, "tool");
++                detail.summary = text(input, "summary");
++                HookEvent::NeedsInput {
++                    kind: match text(input, "wait")?.as_str() {
++                        "permission" => WaitKind::Permission,
++                        "question" => WaitKind::Question,
++                        _ => return None,
++                    },
++                }
++            }
++            "turn_ended" => {
++                let end = match text(input, "end")?.as_str() {
++                    "done" => TurnEnd::Done,
++                    "failed" => TurnEnd::Failed,
++                    "interrupted" => TurnEnd::Interrupted,
++                    _ => return None,
++                };
++                detail.reply = text(input, "reply");
++                detail.error = text(input, "error");
++                // Pinrail's report keeps one excerpt: on a failed turn the
++                // error is the useful text, not the partial assistant reply.
++                if end == TurnEnd::Failed && detail.error.is_some() {
++                    detail.reply = None;
++                }
++                HookEvent::TurnEnded { end }
++            }
++            "ended" => {
++                detail.reason = text(input, "reason");
++                HookEvent::Ended
++            }
++            _ => return None,
++        };
++        Some(HookReport {
++            session,
++            event,
++            detail,
++        })
++    }
++
++    fn prompt_context(&self, note: &str) -> Option<String> {
++        Some(note.to_string())
++    }
++
++    fn start(&self, request: &StartRequest) -> Option<StartPlan> {
++        let launch = launch_now()?;
++        Some(StartPlan {
++            argv: start_argv(&launch, request),
++            session: None,
++            type_task: None,
++        })
++    }
++
++    fn resume(&self, session: &str) -> Option<Vec<String>> {
++        let launch = launch_now()?;
++        resume_argv(&launch, session)
++    }
++
++    fn submit(&self) -> Option<SubmitPlan> {
++        Some(PASTE_AND_ENTER)
++    }
++
++    fn args_example(&self) -> Option<&'static str> {
++        Some("--permission-mode workspace-write")
++    }
++
++    fn skip_checks_flags(&self) -> &'static [&'static str] {
++        &[]
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_manifest_and_an_installed_profile_make_a_launch() {
++        let dir = tempfile::tempdir().unwrap();
++        let home = dir.path();
++        let root = home.join(".dsh");
++        std::fs::create_dir_all(root.join("profiles/pinrail")).unwrap();
++        std::fs::create_dir_all(root.join("pinrail")).unwrap();
++        std::fs::write(root.join("profiles/pinrail/package.json"), "{}").unwrap();
++        std::fs::write(
++            root.join("pinrail/agent.json"),
++            r#"{"protocol":1,"dsh":"/opt/dsh","profile":"pinrail"}"#,
++        )
++        .unwrap();
++        let env = |key: &str| match key {
++            "HOME" => Some(home.display().to_string()),
++            _ => None,
++        };
++        let launch = ready_in(home, &env).unwrap();
++        assert_eq!(launch.dsh, "/opt/dsh");
++        assert_eq!(launch.profile, "pinrail");
++        let report = Dsh
++            .parse_hook(
++                "started",
++                &serde_json::json!({"protocol":1,"source":"startup","cwd":"/work"}),
++                &|key| (key == "DSH_SESSION_ID").then(|| "session-1".to_string()),
++            )
++            .unwrap();
++        assert_eq!(report.session, "session-1");
++        assert_eq!(report.event, HookEvent::Started { source: crate::hooks::StartSource::Startup });
++    }
++
++    #[test]
++    fn start_and_resume_use_the_recorded_launcher_and_task() {
++        let launch = Launch {
++            protocol: 1,
++            dsh: "/opt/dsh".to_string(),
++            profile: "pinrail".to_string(),
++        };
++        let request = StartRequest {
++            task: Some("fix it"),
++            extra_args: &["--permission-mode".to_string(), "workspace-write".to_string()],
++            session_id: "",
++        };
++        assert_eq!(
++            start_argv(&launch, &request),
++            ["/opt/dsh", "--profile", "pinrail", "--pinrail-cli", "--permission-mode", "workspace-write", "--task", "fix it"]
++                .map(str::to_string)
++        );
++        assert_eq!(
++            resume_argv(&launch, "session-1"),
++            Some(vec!["/opt/dsh", "--profile", "pinrail", "--resume", "session-1"].into_iter().map(str::to_string).collect())
++        );
++        assert!(resume_argv(&launch, "../escape").is_none());
++    }
++
++    #[test]
++    fn a_protocol_two_report_is_ignored() {
++        let report = Dsh.parse_hook(
++            "prompt",
++            &serde_json::json!({"protocol":2,"prompt":"hi"}),
++            &|_| Some("session-1".to_string()),
++        );
++        assert!(report.is_none());
++    }
++}
+diff --git a/desktop/runtime/src/agents/mod.rs b/desktop/runtime/src/agents/mod.rs
+index a6a5a23..299dbea 100644
+--- a/desktop/runtime/src/agents/mod.rs
++++ b/desktop/runtime/src/agents/mod.rs
+@@ -6,6 +6,7 @@ mod codex;
+ mod codex_trust;
+ mod copilot;
+ mod cursor;
++mod dsh;
+ mod grok;
+ mod opencode;
+ mod pi;
+@@ -17,6 +18,7 @@ pub use claude_code::ClaudeCode;
+ pub use codex::Codex;
+ pub use copilot::Copilot;
+ pub use cursor::{Cursor, is_cursor_command};
++pub use dsh::Dsh;
+ pub use grok::Grok;
+ pub use opencode::OpenCode;
+ pub use pi::Pi;
+diff --git a/desktop/runtime/src/detect.rs b/desktop/runtime/src/detect.rs
+index b257738..52b8681 100644
+--- a/desktop/runtime/src/detect.rs
++++ b/desktop/runtime/src/detect.rs
+@@ -147,6 +147,17 @@ mod tests {
+         assert_eq!(detect_under(NESTED, None).as_deref(), Some("claude-code"));
+     }
+ 
++    #[test]
++    fn a_deepseek_harness_shell_names_its_agent_and_session() {
++        let env = [("DSH_SESSION_ID", "dsh-1")];
++        assert_eq!(detect_under(&env, None).as_deref(), Some("deepseek-harness"));
++        let session = super::session_with(
++            |k| env.iter().find(|(key, _)| *key == k).map(|(_, value)| value.to_string()),
++            |_| None,
++        );
++        assert_eq!(session.as_deref(), Some("dsh-1"));
++    }
++
+     #[test]
+     fn the_session_is_the_one_of_the_agent_detected() {
+         let env: HashMap<&str, &str> = NESTED.iter().copied().collect();
+@@ -295,4 +306,4 @@ mod tests {
+             Some("482560b1-6fc7")
+         );
+     }
+-}
++}
+\ No newline at end of file
+diff --git a/desktop/runtime/src/registry.rs b/desktop/runtime/src/registry.rs
+index 0b05254..d77a858 100644
+--- a/desktop/runtime/src/registry.rs
++++ b/desktop/runtime/src/registry.rs
+@@ -256,6 +256,19 @@ const AGENTS: &[AgentSpec] = &[
+             also_reads: &[],
+         }),
+     },
++    AgentSpec {
++        id: "deepseek-harness",
++        aliases: &["dsh"],
++        label: "DeepSeek Harness",
++        binaries: &["dsh"],
++        markers: &["DSH_SESSION_ID"],
++        session_var: Some("DSH_SESSION_ID"),
++        folders: Some(Folders {
++            config: ".dsh",
++            skills: ".dsh/skills",
++            also_reads: &[],
++        }),
++    },
+     AgentSpec {
+         id: "kimi",
+         aliases: &[],
+@@ -284,7 +297,7 @@ mod tests {
+                 assert!(find(other).is_some(), "{} reads {other}", agent.id);
+             }
+         }
+-        assert_eq!(all().len(), 15);
++        assert_eq!(all().len(), 16);
+         assert_eq!(find("hermes").map(|a| a.id), Some("hermes-agent"));
+         assert!(find("nobody").is_none());
+     }
+diff --git a/docs/agents/supported.md b/docs/agents/supported.md
+index 40d390a..7f63063 100644
+--- a/docs/agents/supported.md
++++ b/docs/agents/supported.md
+@@ -5,7 +5,7 @@ description: "What Pinrail does with each coding agent: its skill, its status re
+ 
+ Pinrail works with any agent that can run the `pinrail` command. For the agents on this page it does more: it installs its skill, shows what the agent is doing, and starts, resumes and messages the agent. The tables show what each agent supports, and the sections under them say what Pinrail installs for each one.
+ 
+-You connect an agent with **Connect** in [Settings › Agents](/docs/using/settings/#agents). For each of the eight agents in the tables, connecting installs two things together: Pinrail's skill, which tells the agent how to use the `pinrail` command, and what reports the agent's state, which is a set of hooks, an extension or a plugin, depending on the agent. **Update** brings both up to date after an update of Pinrail, and **Remove** takes both away.
++You connect an agent with **Connect** in [Settings › Agents](/docs/using/settings/#agents). For each agent in the tables, connecting installs Pinrail's skill, which tells the agent how to use the `pinrail` command, and brings its state reporting up to date. Usually that reporting is a set of hooks, an extension or a plugin; DeepSeek Harness reports through the `dsh-pinrail` plugin in its Pinrail CLI profile, and Pinrail checks that profile when connecting. **Update** brings both up to date after an update of Pinrail, and **Remove** takes both away.
+ 
+ In the tables, **✓** means yes, **—** means no, and **◐** means partly, with a note under the table.
+ 
+@@ -21,6 +21,7 @@ In the tables, **✓** means yes, **—** means no, and **◐** means partly, wi
+ | **Grok CLI** | ✓ | ✓ | ✓ | ✓ |
+ | **Pi** | ✓ | ◐ | ✓ | ✓ |
+ | **Antigravity CLI** | ✓ | ◐ | ◐ | ✓ |
++| **DeepSeek Harness** | ✓ | ✓ | ✓ | ✓ |
+ 
+ - **Working**, **Permission**, **Answer** and **Finished** are the states that a connected agent reports: that it works on a turn, waits for a permission, waits for your answer to a question it asks in its terminal, and has finished its turn. See [What the agent is doing](/docs/concepts/sessions/#what-the-agent-is-doing).
+ - **Cursor** has no hook for a permission. Pinrail shows one only in a session that it runs, and only while you are not looking at that session's terminal.
+@@ -39,8 +40,9 @@ In the tables, **✓** means yes, **—** means no, and **◐** means partly, wi
+ | **Grok CLI** | ✓ | ✓ | ✓ | — | — |
+ | **Pi** | ✓ | ✓ | ✓ | — | — |
+ | **Antigravity CLI** | ◐ | ✓ | ✓ | — | — |
++| **DeepSeek Harness** | ✓ | ✓ | ✓ | — | — |
+ 
+-- **Start** and **Resume** run the agent in Pinrail's [terminal host](/docs/concepts/terminal-host/). **Codex** and **Antigravity CLI** choose their own session id, which Pinrail learns from their hooks, so Pinrail starts them only once they are connected. The **New session** page says so and offers **Connect**. Pinrail starts the other agents whether they are connected or not.
++- **Start** and **Resume** run the agent in Pinrail's [terminal host](/docs/concepts/terminal-host/). **Codex**, **Antigravity CLI** and **DeepSeek Harness** choose their own session id, which Pinrail learns from their hooks, so Pinrail starts them only once they are connected. The **New session** page says so and offers **Connect**. Pinrail starts the other agents whether they are connected or not.
+ - **Messages** are the messages you send from a session, which Pinrail types into the agent's terminal once the agent is idle. A connected agent reports when it is idle. While an agent is not connected, Pinrail knows only what the agent reports in its terminal. An agent that reports nothing there, such as Cursor, then receives a message when you choose **Type now**. See [Messages to the agent](/docs/concepts/sessions/#messages-to-the-agent).
+ - **Open in Pinrail** opens a session that still runs in your own terminal, by starting a second process of the agent on the same session. Pinrail offers it only for Claude Code. Any of these agents can be resumed in Pinrail once its session has stopped. Pinrail cannot tell whether a session still runs when its agent is not connected and Pinrail did not start it. It then offers **Open in Pinrail** for any of these agents, so close the session in your terminal first.
+ - **Attached files** means that Pinrail lets the agent read the files you attach to a message without asking for a permission. Pinrail does this for Claude Code in the sessions that it runs, and for **OpenCode** through its plugin, so only while OpenCode is connected. Pinrail changes nothing for the other agents, which ask, or not, as their own permission settings say. Copilot CLI, for example, asks before it reads a file outside the folder it works in, and Pi reads the files without asking.
+@@ -112,10 +114,17 @@ Each section lists what **Connect** installs for the agent. The paths are the ag
+ - **Extension:** `~/.pi/agent/extensions/pinrail.ts`, or the file in `$PI_CODING_AGENT_DIR/extensions`. Pi loads it when it starts.
+ - Tested with Pi 1.5.2.
+ 
++### DeepSeek Harness
++
++- **Skill:** `$DSH_HOME/skills/pinrail` (or `~/.dsh/skills/pinrail`), installed by Pinrail's Connect.
++- **Status:** the `dsh-pinrail` plugin, installed in the DSH `pinrail` profile, reports through `pinrail hook deepseek-harness`.
++- **Start, resume and messages:** Pinrail launches the minimal `pinrail` DSH profile from the launcher and profile recorded by the integration setup script. That profile uses DSH's base agent runtime without the Web server or UI. The terminal app answers DSH approvals and questions.
++- The setup script is in this repository. DSH sessions created in other profiles, including the Web profile, cannot be resumed by the `pinrail` profile; DSH refuses a composition change.
++
+ ### Antigravity CLI
+ 
+ - **Skill:** `~/.gemini/antigravity-cli/skills/pinrail`.
+ - **Hooks:** a hook named `pinrail` in `~/.gemini/config/hooks.json`.
+ - Antigravity CLI reports a conversation at its first prompt, and reports nothing when you resume one until the next prompt.
+ - Pinrail starts Antigravity CLI only once it is connected.
+-- Tested with `agy` 1.5.26.
++- Tested with `agy` 1.5.26.
+\ No newline at end of file
+diff --git a/packages/agent-icons/src/agents.generated.json b/packages/agent-icons/src/agents.generated.json
+index 6f2751c..72f3b15 100644
+--- a/packages/agent-icons/src/agents.generated.json
++++ b/packages/agent-icons/src/agents.generated.json
+@@ -77,6 +77,13 @@
+       "hermes"
+     ]
+   },
++  {
++    "id": "deepseek-harness",
++    "label": "DeepSeek Harness",
++    "aliases": [
++      "dsh"
++    ]
++  },
+   {
+     "id": "kimi",
+     "label": "Kimi Code",

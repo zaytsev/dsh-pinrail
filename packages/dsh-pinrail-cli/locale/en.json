@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Pinrail terminal agent",
+    "description": "Runs a minimal interactive DeepSeek Harness session for Pinrail.",
+    "detail": "docs/DETAIL.md"
+  }
+}

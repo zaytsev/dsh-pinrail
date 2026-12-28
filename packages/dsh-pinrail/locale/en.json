@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Pinrail",
+    "description": "Reports DeepSeek Harness sessions, turns and waiting states to Pinrail.",
+    "detail": "docs/DETAIL.md"
+  }
+}
