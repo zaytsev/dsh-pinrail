@@ -4,6 +4,8 @@ A minimal interactive DSH profile used by Pinrail to start and resume DeepSeek H
 
 Start it directly with `dsh --profile pinrail`, or let Pinrail pass the recorded DSH launcher and profile from the setup manifest. Type a message at `dsh> `; Pinrail may type messages while the agent is idle. Approvals and ask-user questions are answered in the terminal.
 
+To leave the session, enter `exit`, `quit`, `/exit` or `/quit`, or press Ctrl-D or Ctrl-C at an empty prompt. Ctrl-C clears a partially typed line and re-prompts; while a turn is running, Ctrl-C cancels the turn instead. The CLI cancels a running turn, flushes the session, restores the terminal and exits cleanly. SIGTERM and EOF also shut it down. The persisted session can be opened later with `--resume`.
+
 The setup command creates the profile and manifest. Pinrail's Connect installs its skill; this profile does not auto-install it.
 
 ## Agent presets and tool execution

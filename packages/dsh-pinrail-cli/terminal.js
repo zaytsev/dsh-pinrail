@@ -7,9 +7,10 @@
  * Consumers never write to process.stdout or process.stderr directly.
  */
 export class InputInterrupted extends Error {
-  constructor() {
+  constructor({ hadInput = false } = {}) {
     super('interrupted')
     this.name = 'InputInterrupted'
+    this.hadInput = hadInput
   }
 }
 
@@ -115,13 +116,14 @@ export class Terminal {
 
   interrupt() {
     const waiter = this.waiters[0]
+    const hadInput = this.buffer !== ''
     this.buffer = ''
     this.prompt = ''
     if (this.tty) this.write('^C\n')
     if (waiter) {
-      if (waiter.cancelOnInterrupt) waiter.reject(new InputInterrupted())
+      if (waiter.cancelOnInterrupt) waiter.reject(new InputInterrupted({ hadInput }))
       else if (this.interruptListener) this.interruptListener()
-      else waiter.reject(new InputInterrupted())
+      else waiter.reject(new InputInterrupted({ hadInput }))
       return
     }
     this.interruptListener?.()

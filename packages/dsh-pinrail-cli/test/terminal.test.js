@@ -27,12 +27,16 @@ test('line input, bracketed paste and EOF share one terminal object', async () =
 
   const interrupted = terminal.readLine('> ', { cancelOnInterrupt: true })
   input.write('\x03')
-  await assert.rejects(interrupted, InputInterrupted)
+  await assert.rejects(interrupted, error => error instanceof InputInterrupted && error.hadInput === false)
+
+  const interruptedWithInput = terminal.readLine('> ', { cancelOnInterrupt: true })
+  input.write('draft\x03')
+  await assert.rejects(interruptedWithInput, error => error instanceof InputInterrupted && error.hadInput === true)
 
   input.end()
   await new Promise(resolve => setTimeout(resolve, 0))
   await assert.rejects(terminal.readLine('> '), InputEof)
-  assert.equal(outputText(), '> > > ')
+  assert.equal(outputText(), '> > > > ')
   terminal.close()
 })
 

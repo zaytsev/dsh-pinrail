@@ -34,6 +34,9 @@ Options:
 Free text entered at the prompt is sent as a user message. Pinrail may type
 messages into this terminal while the agent is idle. DSH approvals and
 ask_user_question prompts are answered here.
+
+To leave the session, enter exit, quit, /exit or /quit, or press Ctrl-D or
+Ctrl-C at an empty prompt. While a turn is running, Ctrl-C cancels the turn.
 `
 
 function textOf(content) {
@@ -71,6 +74,8 @@ function argsSummary(raw) {
   }
   return ''
 }
+
+const EXIT_COMMANDS = new Set(['exit', 'quit', '/exit', '/quit'])
 
 function parseArgs(args) {
   const result = {}
@@ -458,10 +463,15 @@ export async function run(ctx, exit, terminal) {
           line = await terminal.readLine('dsh> ', { cancelOnInterrupt: true })
         } catch (error) {
           if (error instanceof InputEof) break
-          if (error instanceof InputInterrupted) continue
+          if (error instanceof InputInterrupted) {
+            if (error.hadInput) continue
+            break
+          }
           throw error
         }
-        if (line.trim() === '') continue
+        const command = line.trim()
+        if (command === '') continue
+        if (EXIT_COMMANDS.has(command)) break
         submit(line)
       }
       try {
