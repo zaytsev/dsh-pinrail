@@ -4,4 +4,5 @@
       config:
         reportSubagents: false
         browserContext: true
+        pinrailTool: true
         promptHookTimeoutMs: 1500

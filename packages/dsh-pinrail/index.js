@@ -2,15 +2,89 @@
  * dsh-pinrail: report DeepSeek Harness sessions to Pinrail.
  *
  * The plugin reports the existing DSH session lifecycle to Pinrail through
- * `pinrail hook deepseek-harness <event>`. It does not install tools, skills,
- * UI, or write new session event types. Pinrail owns the skill and its UI.
+ * `pinrail hook deepseek-harness <event>` and registers a `pinrail` tool for
+ * running Pinrail CLI commands without the shell timeout. It does not install
+ * skills, UI, or write new session event types. Pinrail owns the skill and its
+ * UI.
  */
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 
 export const name = 'dsh-pinrail'
+export const inject = ['tools']
 
 const START_SOURCES = new Set(['startup', 'resume', 'clear', 'compact'])
+
+const PINRAIL_TOOL_PARAMETERS = {
+  type: 'object',
+  properties: {
+    description: {
+      type: 'string',
+      description: 'Clear, concise description of what this command does, 5-10 words, shown in the session transcript.',
+    },
+    args: {
+      type: 'array',
+      items: { type: 'string' },
+      description: 'Tokenized arguments after the `pinrail` command name, one string per token (no shell quoting). For example, ["submit", "change-map", "--title", "…", "--data", "map.json", "--wait"]. Use this tool for every Pinrail command instead of running `pinrail` in bash.',
+    },
+  },
+  required: ['args'],
+}
+
+const PINRAIL_TOOL_OUTPUT_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    exitCode: { oneOf: [{ type: 'integer' }, { type: 'null' }], description: 'The CLI exit code, or null when it was stopped by a signal.' },
+    signal: { oneOf: [{ type: 'string' }, { type: 'null' }], description: 'The signal that stopped the CLI, if any.' },
+    stdout: { type: 'string', description: 'Everything the CLI wrote to stdout.' },
+    stderr: { type: 'string', description: 'Everything the CLI wrote to stderr.' },
+    aborted: { type: 'boolean', description: 'Whether the call was cancelled.' },
+  },
+  required: ['exitCode', 'signal', 'stdout', 'stderr', 'aborted'],
+}
+
+function toolArgsError(violations) {
+  const error = new Error('invalid arguments: ' + violations.join('; '))
+  error.name = 'ToolArgsError'
+  error.code = 'INVALID_ARGS'
+  error.violations = violations
+  return error
+}
+
+function validatePinrailToolArgs(args) {
+  const value = args !== null && typeof args === 'object' && !Array.isArray(args) ? args : {}
+  const violations = []
+  if (args === null || typeof args !== 'object' || Array.isArray(args)) {
+    violations.push('/: expected an object')
+  }
+  if (value.description !== undefined && typeof value.description !== 'string') {
+    violations.push('/description: must be a string')
+  }
+  if (!Array.isArray(value.args)) {
+    violations.push('/args: must be an array of strings')
+  } else {
+    value.args.forEach((arg, index) => {
+      if (typeof arg !== 'string') violations.push(`/args/${index}: must be a string`)
+    })
+  }
+  if (violations.length > 0) throw toolArgsError(violations)
+  return value
+}
+
+function renderPinrailToolResult(_args, value) {
+  const parts = []
+  if (value.stdout.trim() !== '') parts.push(value.stdout.replace(/\s+$/, ''))
+  if (value.stderr.trim() !== '') parts.push(value.stderr.replace(/\s+$/, ''))
+  const status = []
+  if (value.exitCode !== null && value.exitCode !== 0) status.push(`exit code: ${value.exitCode}`)
+  if (value.signal !== null) status.push(`signal: ${value.signal}`)
+  if (value.aborted) status.push('aborted')
+  const body = parts.join('\n\n')
+  const marker = status.length > 0 ? `[${status.join('; ')}]` : ''
+  const text = [body, marker].filter(part => part !== '').join(body !== '' && marker !== '' ? '\n\n' : '')
+  return [{ type: 'text', text: text === '' ? '(no output)' : text }]
+}
 
 function createUserMessage(input) {
   return Object.freeze({
@@ -67,16 +141,18 @@ function firstQuestion(raw) {
 /**
  * Mount the Pinrail reporter.
  * @param {import('@deepseek-ai/cordis').Context} ctx
- * @param {{pinrailCommand?: string, reportSubagents?: boolean, browserContext?: boolean, promptHookTimeoutMs?: number}} [config]
+ * @param {{pinrailCommand?: string, reportSubagents?: boolean, browserContext?: boolean, promptHookTimeoutMs?: number, pinrailTool?: boolean}} [config]
  */
 export function apply(ctx, config = {}) {
   const command = config.pinrailCommand || process.env.PINRAIL_CLI || 'pinrail'
   const reportSubagents = config.reportSubagents === true
   const browserContext = config.browserContext !== false
+  const registerTool = config.pinrailTool !== false
   const timeoutMs = Number.isFinite(config.promptHookTimeoutMs) ? config.promptHookTimeoutMs : 1500
   const states = new Map()
   const bySession = new Map()
   const queues = new Map()
+  const activeChildren = new Set()
   let warned = false
   let unloading = false
 
@@ -85,6 +161,8 @@ export function apply(ctx, config = {}) {
     for (const entries of queues.values()) {
       for (const child of entries.children ?? []) child.kill('SIGKILL')
     }
+    for (const child of activeChildren) child.kill('SIGKILL')
+    activeChildren.clear()
   })
 
   function warn(error) {
@@ -167,6 +245,86 @@ export function apply(ctx, config = {}) {
   function report(state, event, body, options) {
     void enqueue(state, event, body, options).catch(warn)
   }
+
+  function registerPinrailTool() {
+    const tools = ctx.tools ?? ctx.get?.('tools')
+    if (!tools?.register) return
+    ctx.effect(() => tools.register({
+      name: 'pinrail',
+      host: 'independent',
+      description: 'Run the Pinrail CLI directly. This tool is the only way to run Pinrail in this session: always use it instead of bash or any shell for every `pinrail` command (`ask`, `submit`, `status`, `items`, `wait`, `browser`, `show`, `list`, `plugins`, …), even when the Pinrail skill or another instruction shows a shell command beginning with `pinrail`. Do not run `pinrail` in bash: bash has a command timeout that interrupts review and question waits, while this tool has no timeout and waits for the person as long as needed. Translate each shell example by passing the tokens after `pinrail` as `args`: `pinrail submit change-map --title "…" --data map.json --wait` becomes `args: ["submit", "change-map", "--title", "…", "--data", "map.json", "--wait"]`. The command runs without a shell, in the session working directory, with `DSH_SESSION_ID` set, and returns the exit code, stdout and stderr.',
+      parameters: PINRAIL_TOOL_PARAMETERS,
+      output: {
+        schema: PINRAIL_TOOL_OUTPUT_SCHEMA,
+        render: renderPinrailToolResult,
+      },
+      async execute(rawArgs, exec) {
+        const args = validatePinrailToolArgs(rawArgs)
+        const session = exec?.agent?.session
+        const sessionId = String(session?.id ?? session?.header?.id ?? process.env.DSH_SESSION_ID ?? '')
+        const cwd = session?.header?.cwd || process.cwd()
+        const env = { ...process.env }
+        if (sessionId !== '') env.DSH_SESSION_ID = sessionId
+        const signal = exec?.signal
+        if (signal?.aborted) {
+          return { exitCode: null, signal: null, stdout: '', stderr: '', aborted: true }
+        }
+        return await new Promise((resolve, reject) => {
+          let stdout = ''
+          let stderr = ''
+          let aborted = false
+          let settled = false
+          let child
+          const cleanup = () => {
+            if (child !== undefined) activeChildren.delete(child)
+            signal?.removeEventListener('abort', onAbort)
+          }
+          const finish = (value) => {
+            if (settled) return
+            settled = true
+            cleanup()
+            resolve(value)
+          }
+          const fail = (error) => {
+            if (settled) return
+            settled = true
+            cleanup()
+            reject(error)
+          }
+          const onAbort = () => {
+            aborted = true
+            try { child?.kill('SIGKILL') } catch {}
+            try { child?.stdout?.destroy() } catch {}
+            try { child?.stderr?.destroy() } catch {}
+          }
+          try {
+            child = spawn(command, args.args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] })
+          } catch (error) {
+            fail(new Error(`cannot run pinrail: ${String(error?.message ?? error)}`))
+            return
+          }
+          activeChildren.add(child)
+          child.stdout?.on('data', chunk => { stdout += chunk.toString('utf8') })
+          child.stderr?.on('data', chunk => { stderr += chunk.toString('utf8') })
+          signal?.addEventListener('abort', onAbort, { once: true })
+          child.on('error', error => {
+            fail(new Error(`cannot run pinrail: ${String(error?.message ?? error)}`))
+          })
+          child.on('close', (code, closeSignal) => {
+            finish({
+              exitCode: typeof code === 'number' ? code : null,
+              signal: closeSignal ?? null,
+              stdout,
+              stderr,
+              aborted,
+            })
+          })
+        })
+      },
+    }))
+  }
+
+  if (registerTool) registerPinrailTool()
 
   function waits(state) {
     return state.approvals.size > 0 || state.questions.size > 0

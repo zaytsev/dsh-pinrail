@@ -39,6 +39,8 @@ The terminal profile uses DSH's normal model selection and credentials. Run DSH'
 ## How it works
 
 - The reporter reports `started`, `prompt`, `queued`, `working`, `needs_input`, `turn_ended` and `ended` events with `protocol: 1`, `pid` and `cwd`. Pinrail's hook command stamps the event, origin and process and posts it through the existing report API.
+- The reporter registers a `pinrail` tool that runs the Pinrail CLI directly, without a shell or command timeout, for commands such as `pinrail submit change-map --wait` and `pinrail ask`. It passes `DSH_SESSION_ID` and the session working directory, and returns the exit code, stdout and stderr. Its description tells agents to use it instead of bash for every Pinrail command, even when the Pinrail skill shows shell examples, so review and question waits are not cut off by the shell timeout.
+- Set `pinrailTool: false` in the reporter's `dsh-pinrail` row config to disable registering the `pinrail` tool; it defaults to `true`.
 - A prompt report can return Pinrail browser context. The reporter injects it as an extra user-role context message in the same step, using DSH's pre-step decision.
 - When the profile composes DSH's `agent-preset-registry`, the terminal app resolves and mounts the profile's default preset for new sessions and records that preset in the session metadata. Resume resolves and mounts the session's latest recorded preset. Profiles without a preset registry continue to use their deployment-wide composition.
 - Tool execution is selected by the DSH profile, not by the Pinrail reporter. A profile can enable PTC at the deployment scope or through a preset such as `ptc`; Pinrail's terminal app composes and preserves that choice without installing tools or an executor itself.
